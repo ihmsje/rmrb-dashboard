@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,11 @@ DATE_FMT = "%Y-%m-%d"
 # People's Daily editions are dated by Beijing date, so "today" must be the
 # date in China — not the runner's UTC date, which can lag by up to 8 hours.
 BEIJING = ZoneInfo("Asia/Shanghai")
+# When "today's" edition isn't on paper.people.com.cn yet (it goes up in the
+# Beijing morning), retry instead of recording a silent no-op. Only applies
+# to today — historical dates fail fast. 0 retries preserves old behavior.
+SCRAPE_RETRIES = int(os.environ.get("SCRAPE_RETRIES", "0"))
+SCRAPE_RETRY_WAIT = int(os.environ.get("SCRAPE_RETRY_WAIT", "900"))
 
 SYSTEM_PROMPT = (
     "You are a professional translator rendering text from China's People's Daily "
@@ -187,8 +193,30 @@ def translate_strings(client, strings: list[str]) -> dict[str, str]:
     return {strings[i]: en for i, en in done.items()}
 
 
+def _get_edition_with_retry(date_str: str) -> list[dict]:
+    """Scrape a date, retrying if *today's* paper isn't on the site yet.
+
+    GitHub can delay the scheduled run deep into the Beijing night, before
+    the day's edition is posted online — the exact cause of the silently
+    missing 2026-12-02 / 2026-12-03 editions. Historical dates never retry
+    (the archive is stable and always available).
+    """
+    articles = get_edition(date_str, refresh=True)
+    today = datetime.now(BEIJING).strftime(DATE_FMT)
+    if articles or date_str != today:
+        return articles
+    for attempt in range(1, SCRAPE_RETRIES + 1):
+        print(f"  [retry {attempt}/{SCRAPE_RETRIES}] no edition for {date_str} yet; "
+              f"waiting {SCRAPE_RETRY_WAIT}s for the paper to go up")
+        time.sleep(SCRAPE_RETRY_WAIT)
+        articles = get_edition(date_str, refresh=True)
+        if articles:
+            return articles
+    return articles
+
+
 def main(date_str: str, dry_run: bool = False) -> None:
-    articles = load_edition(date_str) if dry_run else get_edition(date_str, refresh=True)
+    articles = load_edition(date_str) if dry_run else _get_edition_with_retry(date_str)
     if not articles:
         print(f"{date_str}: no edition available — nothing to do.")
         return

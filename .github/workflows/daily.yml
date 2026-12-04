@@ -4,7 +4,11 @@ name: Daily People's Daily update
 # GitHub cron is UTC. 23:40 UTC = 07:40 the next day in Beijing (UTC+8).
 # daily_update.py derives "today" from Beijing time, so the date is correct
 # regardless of the runner's UTC clock. Avoid the top of the hour — GitHub
-# heavily delays/drops scheduled runs there. Runs are best-effort, can lag.
+# heavily delays/drops scheduled runs there; delays of many hours are normal.
+# To survive that, each run also backfills any missing editions from the
+# last 7 days (a dropped run is healed by the next one), retries when today's
+# paper isn't online yet, and a final "verify" job turns the run red if any
+# recent edition is still missing — gaps can no longer pass silently.
 on:
   schedule:
     - cron: "40 23 * * *"
@@ -39,10 +43,22 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Scrape + translate today's edition
+      - name: Scrape + translate (today, plus any missing editions from the last 7 days)
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-        run: python daily_update.py ${{ github.event.inputs.date }}
+          # If this run lands in the Beijing small hours, today's paper may
+          # not be posted yet — retry for up to ~45 min before giving up.
+          SCRAPE_RETRIES: "3"
+          SCRAPE_RETRY_WAIT: "900"
+        run: |
+          if [ -n "${{ github.event.inputs.date }}" ]; then
+            python daily_update.py "${{ github.event.inputs.date }}"
+          else
+            python backfill.py \
+              "$(TZ=Asia/Shanghai date -d '7 days ago' +%F)" \
+              "$(TZ=Asia/Shanghai date +%F)" \
+              --no-commit
+          fi
 
       - name: Commit refreshed data
         run: |
@@ -52,7 +68,9 @@ jobs:
           if git diff --cached --quiet; then
             echo "No data changes to commit."
           else
-            git commit -m "Daily update: $(date -u +%Y-%m-%d)"
+            # Beijing date so the label matches the edition just scraped
+            # (a delayed run on UTC date X often scrapes edition X+1).
+            git commit -m "Daily update: $(TZ=Asia/Shanghai date +%F)"
             git push
           fi
 
@@ -74,3 +92,25 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  # Loud failure: a missing edition must turn the run red instead of passing
+  # silently (green runs with no data is exactly how Dec 2–3 went missing).
+  # Runs after deploy so the site still updates when this check fails.
+  verify:
+    needs: [build, deploy]
+    if: always() && (github.event_name != 'workflow_dispatch' || github.event.inputs.date == '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the last 7 editions exist
+        run: |
+          missing=0
+          for i in 0 1 2 3 4 5 6; do
+            d=$(TZ=Asia/Shanghai date -d "$i days ago" +%F)
+            if [ ! -f "data/edition_$d.json" ]; then
+              echo "::error title=Missing edition $d::data/edition_$d.json was not produced by any run."
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] && echo "OK: editions present for the last 7 days."
+          exit $missing
